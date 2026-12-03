@@ -8,6 +8,7 @@ from ui.market_daily import show_daily
 
 def render():
     st.set_page_config(page_title="StockPilot · 市场日报", page_icon="📊", layout="wide")
+    st.page_link("streamlit_app.py", label="返回首页", icon=":material/arrow_back:")
     st.title("市场日报")
     st.caption("查看最近交易日的指数与行业表现，以及腾讯证券最新个股快照。")
     if st.button("生成市场日报", type="primary"):

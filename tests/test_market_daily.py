@@ -54,8 +54,8 @@ def test_page_builds_on_request_and_retains_previous_report_on_failure(monkeypat
                 "industry": None, "stocks": None, "indices": [{"name": "上证指数", "close": 100, "change": -1.0}]}
     fetch = Mock(side_effect=[snapshot, None])
     monkeypatch.setattr(daily, "fetch_daily_report", fetch)
-    page = Path(__file__).resolve().parents[1] / "pages/3_市场日报.py"
-    at = AppTest.from_file(str(page), default_timeout=30).run()
+    main_page = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+    at = AppTest.from_file(str(main_page), default_timeout=30).switch_page("pages/3_市场日报.py").run()
     fetch.assert_not_called()
     at.button[0].click().run()
     assert not at.exception

@@ -8,8 +8,10 @@ import subprocess
 import sys
 
 import pytest
+from requests.utils import select_proxy
 
 from scripts import bootstrap, launch_local
+from web_app import configure_industry_connection
 
 
 @pytest.mark.skipif(shutil.which('powershell.exe') is None, reason='Windows PowerShell required')
@@ -135,6 +137,29 @@ def test_health_checks_ignore_system_proxy(monkeypatch):
     launch_local.wait_ready(SimpleNamespace(poll=lambda: None), 'http://127.0.0.1:18555')
     assert build.call_args.args[0].proxies == {}
     opener.open.assert_called_once_with('http://127.0.0.1:18555/_stcore/health', timeout=2)
+
+
+def test_industry_connection_keeps_other_proxy_routes(monkeypatch):
+    import akshare as ak
+
+    inherited = {'https': 'http://127.0.0.1:7890', 'http': 'http://127.0.0.1:7890'}
+    apply_proxies = Mock()
+    monkeypatch.setattr(ak, 'get_proxies', lambda: inherited)
+    monkeypatch.setattr(ak, 'set_proxies', apply_proxies)
+    monkeypatch.delenv('STOCKPILOT_THS_USE_PROXY', raising=False)
+
+    configure_industry_connection()
+
+    proxies = apply_proxies.call_args.args[0]
+    assert select_proxy('http://q.10jqka.com.cn/thshy/', proxies) == ''
+    assert select_proxy('https://q.10jqka.com.cn/thshy/', proxies) == ''
+    assert select_proxy('https://d.10jqka.com.cn/', proxies) == ''
+    assert select_proxy('https://proxy.finance.qq.com/', proxies) == inherited['https']
+
+    apply_proxies.reset_mock()
+    monkeypatch.setenv('STOCKPILOT_THS_USE_PROXY', '1')
+    configure_industry_connection()
+    apply_proxies.assert_not_called()
 
 def test_ready_environment_without_marker_skips_pip_install(tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap, 'ROOT', tmp_path)

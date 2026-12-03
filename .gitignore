@@ -16,9 +16,6 @@ data/models/
 data/rag/
 data/documents/
 data/forecasting/
+data/a_share_directory.json
+data/.a-share-directory-*/
 tmp/
-
-data/
-validation/
-scripts/python-local.txt
-.streamlit/secrets.toml

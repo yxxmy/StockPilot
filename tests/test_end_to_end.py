@@ -177,7 +177,8 @@ def test_complete_ui_to_history_with_real_bge(system):
     assert {"https://example.invalid/test-notice", "https://example.invalid/test-news"}.issubset(
         {item.proto.url for item in brief.get("link_button")}
     )
-    assert any("接下来核对" in item.value for item in brief.text)
+    assert any(item.value.startswith("公告 · ") for item in brief.text)
+    assert not any(item.value.startswith(("关注 · ", "接下来核对 · ")) for item in brief.text)
     pdf = next(item for item in brief.expander if item.label == "核对本地 PDF 原文")
     assert any("物理第" in item.value and "[R1]" in item.value for item in pdf.text)
     at.run()

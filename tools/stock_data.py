@@ -7,6 +7,8 @@ import akshare as ak
 import numpy as np
 import pandas as pd
 import requests
+from akshare.exceptions import APIError, DataParsingError
+from akshare.utils.http import Push2RateLimitError
 
 # AKShare的公开配置：每次HTTP连接5秒、读取15秒；不是整个分析的硬性总时限。
 # 设置一次，不在并发调用中反复修改/恢复全局配置。
@@ -20,7 +22,6 @@ class StockDataError(RuntimeError):
 
 
 def _network_category(exc):
-    from akshare.utils.http import Push2RateLimitError
     if isinstance(exc, Push2RateLimitError):
         return "market_rate_limit"
     if isinstance(exc, (requests.Timeout, TimeoutError)):
@@ -68,44 +69,38 @@ def get_stock_history(symbol: str, start_date: str, end_date: str) -> pd.DataFra
     if start > end:
         raise ValueError("start_date 不能晚于 end_date")
 
-    source = "AKShare / 东方财富"
+    dates = {"start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")}
+    source = "AKShare / 腾讯证券"
     warning = ""
     try:
-        raw = ak.stock_zh_a_hist(
-            symbol=symbol, period="daily", start_date=start.strftime("%Y%m%d"),
-            end_date=end.strftime("%Y%m%d"), adjust="",
-        )
+        # AKShare 未自动给科创板 CDR 的代码添加市场前缀。
+        tx_symbol = f"sh{symbol}" if symbol.startswith("689") else symbol
+        raw = ak.stock_zh_a_hist_tx(symbol=tx_symbol, **dates, adjust="")
+        if isinstance(raw, pd.DataFrame):
+            raw = raw.rename(columns={value: key for key, value in FIELD_MAP.items()})
+        data = normalize_history(raw, symbol, start_date, end_date)
+        # 腾讯接口的 volume 已由 AKShare 统一为股，界面及报告以手展示。
+        data["volume"] = data["volume"] / 100
+    except (requests.RequestException, TimeoutError, APIError, DataParsingError, KeyError, EmptyDataError) as primary_error:
+        try:
+            raw = ak.stock_zh_a_hist(symbol=symbol, period="daily", **dates, adjust="")
+        except Exception as backup_error:
+            error = StockDataError(f"获取 {symbol} 历史行情失败：腾讯和东方财富均不可用")
+            if isinstance(backup_error, Push2RateLimitError):
+                error.category = "market_rate_limit"
+            elif isinstance(primary_error, (requests.RequestException, TimeoutError)):
+                error.category = _network_category(primary_error)
+            elif isinstance(backup_error, (requests.RequestException, TimeoutError)):
+                error.category = _network_category(backup_error)
+            raise error from primary_error
+        data = normalize_history(raw, symbol, start_date, end_date)
+        source = "AKShare / 东方财富"
+        warning = "腾讯证券日线暂不可用，本次使用东方财富日线。"
+    except StockDataError:
+        raise
     except Exception as exc:
-        # 仅网络失败尝试另一真实数据源一次，不重试已限流的东方财富。
-        if isinstance(exc, (requests.RequestException, TimeoutError)):
-            try:
-                raw = ak.stock_zh_a_hist_tx(symbol=symbol, start_date=start.strftime("%Y%m%d"),
-                    end_date=end.strftime("%Y%m%d"), adjust="")
-                if not isinstance(raw, pd.DataFrame):
-                    raise DataValidationError("备用行情返回值不是DataFrame")
-                if raw.empty:
-                    raise EmptyDataError("备用行情源没有返回指定区间的数据")
-                missing = set(FIELD_MAP.values()) - set(raw.columns)
-                if missing:
-                    raise DataValidationError("备用行情缺失必要字段")
-                raw = raw.copy()
-                if raw["volume"].map(lambda value: isinstance(value, (bool, np.bool_))).any():
-                    raise DataValidationError("备用行情成交量含布尔值")
-                # AKShare>=1.20.35腾讯接口统一volume为股；项目统一输出手。
-                raw["volume"] = pd.to_numeric(raw["volume"], errors="raise") / 100
-                raw = raw.rename(columns={value: key for key, value in FIELD_MAP.items()})
-                source = "AKShare / 腾讯证券"
-                warning = "东方财富连接失败，已切换腾讯真实日线；两源均为不复权，成交量统一为手。"
-            except Exception as fallback_exc:
-                error = StockDataError(f"获取 {symbol} 历史行情失败：主源及备用源均不可用")
-                error.category = _network_category(exc)
-                if isinstance(fallback_exc, (EmptyDataError, DataValidationError)):
-                    error.category = "market_empty" if isinstance(fallback_exc, EmptyDataError) else "market_validation"
-                raise error from exc
-        else:
-            raise StockDataError(f"获取 {symbol} 历史行情失败") from exc
+        raise StockDataError(f"获取 {symbol} 历史行情失败") from exc
 
-    data = normalize_history(raw, symbol, start_date, end_date)
     data.attrs.update(source=source, source_warning=warning)
     return data
 

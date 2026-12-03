@@ -11,7 +11,9 @@ from test_forecasting_data import frames  # noqa:F401
 
 
 def page():
-    return AppTest.from_file(str(Path(__file__).resolve().parents[1]/"pages/1_个股波动预测.py"),default_timeout=60).run()
+    main_page = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+    app = AppTest.from_file(str(main_page), default_timeout=60)
+    return app.switch_page("pages/1_个股波动预测.py").run()
 
 
 @pytest.fixture

@@ -8,21 +8,23 @@ import streamlit as st
 from agents.report_text import report_for_display
 from tools.report_industry import RANKING_SOURCE, industry_context, industry_snapshot, match_current_industry, report_end
 from ui.charts import report_trend_chart
-from ui.report_events import event_highlights, show_event_highlights
+from ui.report_events import event_highlights, show_document_references, show_event_highlights
 from ui.report_share import (
-    INDUSTRY_MANUAL, INDUSTRY_MEMBERSHIP, INDUSTRY_METHOD, industry_details, share_html, summary_metrics,
+    INDUSTRY_MANUAL, INDUSTRY_MEMBERSHIP, INDUSTRY_METHOD, industry_details, market_takeaway, share_html, summary_metrics,
 )
 from ui.service import public_text
 
 
-def _render_summary(market, metrics):
+def _render_summary(market, metrics, scope):
     dates = market["actual_range"]
     st.subheader(f"{public_text(market.get('symbol', ''))} · 个股研究简报")
     source = public_text(market.get("source") or "来源未记录")
-    st.caption(f"行情区间 {public_text(dates[0])} 至 {public_text(dates[-1])} · {source} · 不复权")
+    st.caption(f"{public_text(dates[0])} 至 {public_text(dates[-1])} · {source} · 不复权")
     if warning := market.get("source_warning"):
-        st.warning(public_text(warning))
+        st.caption(public_text(warning))
 
+    with st.container(border=True, key=f"report-takeaway-{scope}"):
+        st.markdown(f"**{market_takeaway(market)}**")
     for column, (label, value, delta, note) in zip(st.columns(len(metrics)), metrics):
         with column.container(border=True):
             st.metric(label, value, delta=delta)
@@ -41,8 +43,8 @@ def _render_industry(market, scope):
     state = st.session_state.get(state_key, {})
     if state.get("report_key") != report_key:
         state = {}
-    st.caption(f"比较截至 {end:%Y-%m-%d} 的近 5 和 20 个交易日。首次加载可能需要约一分钟。")
-    if not state.get("snapshot") and st.button("加载行业排名", key=f"load_{state_key}"):
+    if not state.get("snapshot") and st.button("加载行业排名", key=f"load_{state_key}",
+                                                help=f"截至 {end:%Y-%m-%d} 的近 5 和 20 个交易日排名。"):
         state = {"report_key": report_key}
         try:
             with st.spinner("正在读取对应交易日的行业数据…"):
@@ -65,10 +67,9 @@ def _render_industry(market, scope):
     membership = state.get("membership")
     names = sorted(snapshot["quotes"]["行业"].tolist())
     preferred = membership["name"] if membership else None
-    if preferred is None:
-        st.caption("当前公开资料未能核实所属行业，可以手动选择一个对照行业。")
     name = st.selectbox("对照行业", names, index=names.index(preferred) if preferred else None,
-                        placeholder="请选择行业", key=f"{state_key}_{symbol}_{end.isoformat()}")
+                        placeholder="请选择行业", key=f"{state_key}_{symbol}_{end.isoformat()}",
+                        help="未预选行业时，可手动选择一个行业作对照。")
     if name is None:
         return None
     context = industry_context(snapshot, name, membership)
@@ -77,13 +78,14 @@ def _render_industry(market, scope):
         return None
     for detail in industry_details(context):
         st.text(detail)
-    st.caption(INDUSTRY_METHOD)
-    st.link_button("查看同花顺行业", RANKING_SOURCE)
-    if context["membership"]:
-        st.caption(INDUSTRY_MEMBERSHIP)
-        st.link_button("核对当前成分股名单", context["membership"]["source"])
-    else:
-        st.caption(INDUSTRY_MANUAL)
+    with st.expander("行业口径与来源"):
+        st.caption(INDUSTRY_METHOD)
+        st.link_button("查看同花顺行业", RANKING_SOURCE)
+        if context["membership"]:
+            st.caption(INDUSTRY_MEMBERSHIP)
+            st.link_button("核对当前成分股名单", context["membership"]["source"])
+        else:
+            st.caption(INDUSTRY_MANUAL)
     return context
 
 
@@ -102,19 +104,19 @@ def show_report(value, *, scope, result=None):
         market, risk = facts.get("market"), facts.get("risk")
     metrics = summary_metrics(market, risk if isinstance(risk, dict) else {}) if isinstance(market, dict) else []
     if metrics:
-        _render_summary(market, metrics)
-        history = result.get("history") if result else None
-        if history is not None and not history.empty:
-            st.markdown("**收盘价与均线**")
-            st.plotly_chart(report_trend_chart(history), width="stretch")
-        else:
-            st.caption("这份已保存的报告包含摘要和指标。可重新分析该区间查看逐日走势图。")
-        industry = _render_industry(market, scope)
+        _render_summary(market, metrics, scope)
+        references = show_document_references(facts, market)
         events = event_highlights(facts, market)
         show_event_highlights(facts, market, items=events)
+        history = result.get("history") if result else None
+        if history is not None and not history.empty:
+            with st.expander("查看收盘价与均线"):
+                st.plotly_chart(report_trend_chart(history), width="stretch")
+        industry = _render_industry(market, scope)
         symbol = str(market.get("symbol", ""))
         filename = f"StockPilot_{symbol}_{report_end(market)}.html" if re.fullmatch(r"[0-9]{6}", symbol) else "StockPilot.html"
-        st.download_button("下载分享版 HTML", share_html(market, metrics, events, industry).encode("utf-8"),
+        html = share_html(market, metrics, events, industry, references=references)
+        st.download_button("下载分享版 HTML", html.encode("utf-8"),
                            file_name=filename, mime="text/html", key=f"share_report_{scope}", on_click="ignore")
         with st.expander("查看完整报告"):
             st.text(public_text(body))

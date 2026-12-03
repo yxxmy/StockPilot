@@ -10,18 +10,26 @@ from agents import workflow
 from memory import ReportStore
 from memory.store import DEFAULT_DB_PATH
 from tools.stock_data import _parse_date
-from tools.stock_names import load_a_share_names
+from tools.stock_names import load_a_share_names, read_cached_names, save_cached_names
 
 
 def _stock_directory(session):
     cached = session.get("stock_name_directory")
-    if cached is not None and monotonic() - cached[0] < 3600:
+    cache_seconds = 60 if "stock_name_directory_failed_at" in session else 3600
+    if cached is not None and monotonic() - cached[0] < cache_seconds:
         return cached[1]
+    path = Path(os.environ.get("STOCKPILOT_DB_PATH", DEFAULT_DB_PATH)).expanduser().with_name("a_share_directory.json")
     try:
         directory = load_a_share_names()
     except ValueError:
         session["stock_name_directory_failed_at"] = monotonic()
-        raise
+        directory = read_cached_names(path) or (cached[1] if cached else [])
+        if not directory:
+            raise
+        # 离线回退只缓存一分钟，网络恢复后可重新取得最新目录。
+        session["stock_name_directory"] = (monotonic(), directory)
+        return directory
+    save_cached_names(path, directory)
     session["stock_name_directory"] = (monotonic(), directory)
     session.pop("stock_name_directory_failed_at", None)
     return directory
@@ -30,7 +38,7 @@ def _stock_directory(session):
 def stock_display_name(session, symbol):
     """按代码核对展示用简称，名录故障时允许继续展示行情。"""
     failed_at = session.get("stock_name_directory_failed_at")
-    if failed_at is not None and monotonic() - failed_at < 60:
+    if failed_at is not None and monotonic() - failed_at < 60 and "stock_name_directory" not in session:
         return ""
     try:
         names = {name for name, code in _stock_directory(session) if code == symbol}
@@ -66,7 +74,7 @@ def resolve_stock(session, query):
     raise ValueError("在 A 股名录中未找到该简称，请核对股票简称或直接输入六位代码。")
 
 
-def analyze_once(session, symbol, start, end, mode, research=False, question=""):
+def analyze_result(session, symbol, start, end, mode, research=False, question=""):
     symbol, question = symbol.strip(), question.strip()
     if not re.fullmatch(r"[0-9]{6}", symbol):
         raise ValueError("股票代码须为六位数字，例如600519。")
@@ -80,8 +88,7 @@ def analyze_once(session, symbol, start, end, mode, research=False, question="")
     # 同一浏览器会话内相同参数直接复用成功结果，连点/重跑不再次计费或落库。
     completed = session.setdefault("completed", {})
     if key in completed:
-        session["result"] = completed[key]
-        return False
+        return completed[key], False
     if session.get("running"):
         raise ValueError("已有分析正在执行，请等待完成。")
     session["running"] = True
@@ -90,10 +97,15 @@ def analyze_once(session, symbol, start, end, mode, research=False, question="")
         result = workflow.run_analysis(symbol, start_text, end_text,
             local=mode == "本地规则", include_research=research, warmup=True, **options)
         completed[key] = result
-        session["result"] = result
-        return True
+        return result, True
     finally:
         session["running"] = False
+
+
+def analyze_once(session, symbol, start, end, mode, research=False, question=""):
+    result, fresh = analyze_result(session, symbol, start, end, mode, research, question)
+    session["result"] = result
+    return fresh
 
 
 def list_reports(symbol=None):

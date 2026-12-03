@@ -16,9 +16,9 @@ def safe_error_text(value):
 MESSAGES = {
     "configuration": "模型配置不可用，请在本机检查环境变量。",
     "market_data": "行情获取或数据校验失败，请检查日期、代码或上游服务。",
-    "market_connection": "主行情源连接失败，腾讯备用源也不可用；请稍后再试。",
-    "market_timeout": "主行情源请求超时，腾讯备用源也未取得有效数据；本次已停止。",
-    "market_rate_limit": "东方财富连接被断开（SDK提示疑似限流），备用源也不可用；请暂停重复提交。",
+    "market_connection": "腾讯证券和东方财富均未取得行情，请稍后再试。",
+    "market_timeout": "本次获取行情遇到请求超时，腾讯证券和东方财富均未取得行情。",
+    "market_rate_limit": "腾讯证券暂未取得行情，备用源东方财富连接断开（疑似限流），请稍后再试。",
     "market_empty": "行情源未返回指定区间数据，请核对代码、交易日与上市日期。",
     "market_validation": "行情返回字段或数值校验失败，未使用异常数据生成报告。",
     "model_network": "模型网络请求失败。",

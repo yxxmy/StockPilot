@@ -60,7 +60,8 @@ def test_invalid_dates(start, end):
 def test_api_failure_preserves_cause(monkeypatch):
     cause = TimeoutError("测试超时")
     api = Mock(side_effect=cause)
-    monkeypatch.setattr(stock_data.ak, "stock_zh_a_hist", api)
+    monkeypatch.setattr(stock_data.ak, "stock_zh_a_hist_tx", api)
+    monkeypatch.setattr(stock_data.ak, "stock_zh_a_hist", Mock(side_effect=TimeoutError("备用源超时")))
     with pytest.raises(StockDataError, match="获取 600519 历史行情失败") as error:
         get_stock_history("600519", "20240101", "20240131")
     assert error.value.__cause__ is cause

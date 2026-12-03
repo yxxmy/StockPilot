@@ -2,9 +2,11 @@
 
 from datetime import datetime, timedelta, timezone
 from math import isfinite
+import re
 
 import streamlit as st
 
+from agents.announcement_answer import extract_announcement_answer
 from rag.metadata import verified_pdf_url
 from tools.research_data import _url
 from tools.stock_data import DataValidationError
@@ -12,13 +14,6 @@ from ui.service import public_text
 
 
 _BEIJING = timezone(timedelta(hours=8))
-_CHECKS = (
-    (("权益分派", "分红", "派息"), "股东现金分配安排", "核对每股金额、股权登记日和实施日期。"),
-    (("回购",), "回购安排及执行情况", "核对公告处于计划、进展还是完成阶段，以及涉及的金额和期限。"),
-    (("业绩", "年报", "年度报告", "季报", "季度报告", "半年度报告"),
-     "公司经营表现", "核对对应报告期、收入和利润变化，以及公司说明的原因。"),
-    (("风险提示", "诉讼", "处罚", "减持"), "公司披露的风险或股东变动", "核对事项涉及的主体、规模和后续进展。"),
-)
 
 
 def _stamp(value):
@@ -59,12 +54,8 @@ def _document_items(envelope, symbol, kind, start, end):
         url = _source_url(entry.get("url"))
         if not (stamp and start <= stamp.date() <= end and isinstance(title, str) and title.strip() and url):
             continue
-        focus, check = next(
-            ((focus, check) for terms, focus, check in _CHECKS if any(word in title for word in terms)),
-            ("事项进度及影响范围", "打开原文核对涉及主体、发生时间和后续披露。"),
-        )
         items.append({
-            "kind": kind, "stamp": stamp, "title": title.strip(), "focus": focus, "check": check, "url": url,
+            "kind": kind, "stamp": stamp, "title": title.strip(), "url": url,
             "source": entry.get("publisher") or envelope.get("source") or url,
             "excerpt": entry.get("excerpt"),
         })
@@ -94,8 +85,6 @@ def _financial_item(envelope, symbol, start, end):
         "kind": "财务披露", "stamp": disclosed, "title": f"截至 {period:%Y-%m-%d} 报告期的财务指标",
         "source": envelope.get("source") or "报告保存的财务数据",
         "url": url, "excerpt": "，".join(figures),
-        "focus": "该报告期的经营表现",
-        "check": "回看财报原文，核对相同报告期的同比数据、经营现金流和非经常性损益。",
     }]
 
 
@@ -146,32 +135,67 @@ def event_highlights(facts, market):
     return ranked
 
 
-def _show_document_references(rag, symbol):
+def show_document_references(facts, market):
+    rag = _dict(facts.get("rag"))
+    symbol = market.get("symbol")
     records = rag.get("records")
     if not symbol or rag.get("status") != "ok" or not isinstance(records, list):
-        return
+        return []
     matches = [
         hit for hit in records
         if isinstance(hit, dict) and _dict(hit.get("metadata")).get("symbol") == symbol
         and type(hit.get("page")) is int and hit["page"] > 0
         and isinstance(hit.get("text"), str) and hit["text"].strip()
     ]
-    if matches:
-        with st.expander("核对本地 PDF 原文"):
-            st.caption("按报告的正文问题检索，披露日期见各条标注。")
-            for hit in matches[:3]:
-                date = _stamp(hit["metadata"].get("disclosure_date"))
-                disclosed = f" · 披露日 {date:%Y-%m-%d}" if date else ""
-                st.text(public_text(f"[{hit.get('ref_id', '')}] {hit.get('document_name', '')} · 物理第{hit['page']}页{disclosed}"))
-                st.text(public_text(hit["text"]))
-                show_official_pdf_link(hit)
+    if not matches:
+        return []
+
+    answers = []
+    question = rag.get("question")
+    if isinstance(question, str) and all(isinstance(hit.get("document_id"), str) and _ref_id(hit) for hit in matches):
+        answers = extract_announcement_answer(question, matches)
+    cited = {ref_id for _, _, ref_id in answers}
+    hits = sorted(matches, key=lambda hit: _ref_id(hit) not in cited)[:3]
+
+    st.subheader("公告与财报原文")
+    for label, value, ref_id in answers:
+        st.text(f"{label} {value} [{ref_id}]")
+    for label, url in official_reference_links(hits):
+        st.markdown(f"[{label}]({url})")
+    with st.expander("核对本地 PDF 原文"):
+        for hit in hits:
+            date = _stamp(hit["metadata"].get("disclosure_date"))
+            disclosed = f" · 披露日 {date:%Y-%m-%d}" if date else ""
+            st.text(public_text(f"[{hit.get('ref_id', '')}] {hit.get('document_name', '')} · 物理第{hit['page']}页{disclosed}"))
+            st.text(public_text(hit["text"]))
+    return hits
+
+
+def _ref_id(hit):
+    value = hit.get("ref_id")
+    return value if isinstance(value, str) and re.fullmatch(r"R[0-9]+", value) else None
+
+
+def _official_pdf_page(hit):
+    url = verified_pdf_url(hit.get("official_pdf_url"))
+    page = hit.get("page")
+    return f"{url}#page={page}" if url and type(page) is int and page > 0 else None
+
+
+def official_reference_links(hits):
+    pages = {}
+    for hit in hits:
+        if url := _official_pdf_page(hit):
+            page, refs = pages.setdefault(url, (hit["page"], {}))
+            if ref_id := _ref_id(hit):
+                refs[ref_id] = None
+    return [(f"{' · '.join(refs)} · 官方 PDF 第 {page} 页" if refs else f"官方 PDF 第 {page} 页", url)
+            for url, (page, refs) in pages.items()]
 
 
 def show_official_pdf_link(hit):
-    url = verified_pdf_url(hit.get("official_pdf_url"))
-    if url:
-        page = hit["page"]
-        st.markdown(f"[打开官方 PDF · 第 {page} 页]({url}#page={page})")
+    if url := _official_pdf_page(hit):
+        st.markdown(f"[打开官方 PDF · 第 {hit['page']} 页]({url})")
 
 
 def show_event_highlights(facts, market, *, items):
@@ -180,18 +204,13 @@ def show_event_highlights(facts, market, *, items):
         if span := event_date_range(market):
             st.caption(f"事件筛选区间 {span[0]} 至 {span[1]}")
         if not items:
-            st.info("报告所选区间内暂无可追溯的事件条目。可展开原始数据查看覆盖情况。")
+            st.caption("区间内暂无可核对的事件。")
         for item in items:
             with st.container(border=True):
-                label = "披露" if item["kind"] == "财务披露" else "发布"
                 stamp = item["stamp"].isoformat(sep=" ", timespec="seconds").removesuffix(" 00:00:00")
-                st.caption(f"{item['kind']} · {stamp} {label}")
+                st.text(public_text(f"{item['kind']} · {stamp} · {item['source']}"))
                 st.text(public_text(item["title"]))
                 if item["excerpt"]:
                     st.text(public_text(item["excerpt"]))
-                st.text("关注 · " + item["focus"])
-                st.text("接下来核对 · " + item["check"])
-                st.text("来源 · " + public_text(item["source"]))
                 label = "查看财务数据来源" if item["kind"] == "财务披露" else "打开来源"
                 st.link_button(label, item["url"])
-    _show_document_references(_dict(facts.get("rag")), market.get("symbol"))

@@ -30,14 +30,19 @@ def _numbers(frame, columns):
         )
 
 
-def stock_quotes():
+def a_share_snapshot():
     raw = ak.stock_zh_a_spot_tx()
     kind = raw["stock_type"]
     # 腾讯分别标记主板、科创板和创业板，北交所在 A 股榜中使用 GP。
     mainland_a = kind.isin(["GP-A", "GP-A-KCB", "GP-A-CYB"])
     beijing_a = kind.eq("GP") & raw["code"].astype("string").str.startswith("bj", na=False)
+    return raw.loc[mainland_a | beijing_a]
+
+
+def stock_quotes():
+    raw = a_share_snapshot()
     fields = {"code": "代码", "name": "名称", "zdf": "涨跌幅（%）", "turnover": "成交额（亿元）", "hsl": "换手率（%）"}
-    quotes = raw.loc[mainland_a | beijing_a, list(fields)].rename(columns=fields)
+    quotes = raw[list(fields)].rename(columns=fields)
     for days, column in PERIOD_RETURNS.items():
         quotes[column] = raw[f"zdf_d{days}"] if f"zdf_d{days}" in raw else float("nan")
     quotes["代码"] = quotes["代码"].astype("string").str.extract(r"^(?:sh|sz|bj)([0-9]{6})$", expand=False)
@@ -138,40 +143,6 @@ def industry_period_quotes(dates, *, periods=(5, 20)):
     if not quotes[required].notna().any().any():
         raise ValueError("行业日线没有可用的涨幅或成交额")
     return quotes
-
-
-def refresh_rankings(saved, *, multi_day=False):
-    """各榜单独立更新，失败时继续使用该榜已有的快照。"""
-    now = datetime.now(BEIJING)
-    dates = []
-    try:
-        if multi_day:
-            dates = completed_dates(now)
-            reference_date = dates[-1] if dates else None
-        else:
-            reference_date = latest_closed_date(now)
-    except Exception:
-        reference_date = None
-
-    snapshots, failed = dict(saved), []
-    industry_loader = (HISTORICAL_INDUSTRY, partial(industry_period_quotes, dates), INDUSTRY_SOURCE) if multi_day else (
-        "行业", industry_quotes, INDUSTRY_SOURCE
-    )
-    for label, loader, source in (("个股", stock_quotes, STOCK_SOURCE), industry_loader):
-        try:
-            quotes = loader()
-        except Exception:
-            failed.append(label)
-        else:
-            snapshots[label] = {
-                "quotes": quotes,
-                "fetched_at": datetime.now(BEIJING),
-                "reference_date": reference_date,
-                "source": source,
-            }
-            if label == HISTORICAL_INDUSTRY:
-                snapshots[label]["dates"] = dates[-21:]
-    return snapshots, failed
 
 
 def ranking(quotes, by="涨跌幅（%）"):

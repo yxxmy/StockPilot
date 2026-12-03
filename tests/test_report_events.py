@@ -32,7 +32,7 @@ def test_event_highlights_balances_sources_and_skips_unusable_records():
     assert [entry["url"] for entry in entries] == [
         "https://example.invalid/buyback", "https://example.invalid/financials", "https://example.invalid/news",
     ]
-    assert "金额和期限" in entries[0]["check"]
+    assert entries[0]["source"] == "披露来源"
     assert "营业收入 9.00 亿元" == entries[1]["excerpt"]
 
     facts["news"]["notices"]["symbol"] = "000001"

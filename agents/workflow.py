@@ -45,7 +45,7 @@ class StockState(TypedDict, total=False):
 
 
 LIMITATIONS = (
-    "仅分析查询范围内的历史日线，来源 AKShare / 东方财富，不复权，成交量单位为手。"
+    "仅分析查询范围内的不复权历史日线，成交量单位为手。"
     "历史数据不足时，相关指标留空；除权除息可能造成价格跳空。"
     "未获取财务、公告、新闻或持仓，不能评估完整投资风险；不是收益预测或买卖建议。"
 )
@@ -68,14 +68,14 @@ def market_facts(data: pd.DataFrame, symbol: str, start: str, end: str) -> dict:
                "macd_hist", "rsi14", "pct_change", "volume_ma5", "volume_ratio"]
     return {
         "symbol": symbol,
-        "source": data.attrs.get("source", "AKShare / 东方财富"),
+        "source": data.attrs.get("source") or "来源未记录",
         "source_warning": data.attrs.get("source_warning", ""),
         "requested_range": [start, end],
         "actual_range": [data["date"].min().strftime("%Y-%m-%d"), latest["date"].strftime("%Y-%m-%d")],
         "record_count": len(data),
         "latest": {column: _number(latest[column]) for column in columns},
         "missing_indicators": [column for column in columns if pd.isna(latest[column])],
-        "limitations": LIMITATIONS.replace("AKShare / 东方财富", data.attrs.get("source", "AKShare / 东方财富")),
+        "limitations": LIMITATIONS,
     }
 
 
@@ -104,7 +104,7 @@ def risk_facts(data: pd.DataFrame) -> dict:
         "annualized_volatility_pct": volatility,
         "flags": flags,
         "method": "不复权区间价格变化；最大回撤为非正数，单条样本为0；波动率=日收益样本标准差×sqrt(252)×100",
-        "limitations": LIMITATIONS.replace("AKShare / 东方财富", data.attrs.get("source", "AKShare / 东方财富")),
+        "limitations": LIMITATIONS,
     }
 
 
@@ -144,7 +144,6 @@ def build_graph(client=None, history_loader=get_stock_history, *, include_resear
                 if data.empty:
                     raise EmptyDataError("所选区间没有交易记录")
             facts = market_facts(data, state["symbol"], state["start_date"], state["end_date"])
-            facts["limitations"] = facts["limitations"].replace("AKShare / 东方财富", facts["source"])
             if include_research:
                 facts["limitations"] = RESEARCH_LIMITATIONS
             summary = client.describe("Market Agent", facts) if client else "本地规则：行情和指标已计算，数值见 market_facts。"
@@ -201,7 +200,6 @@ def build_graph(client=None, history_loader=get_stock_history, *, include_resear
 
     def report(state: StockState):
         limitations = RESEARCH_LIMITATIONS if include_research else LIMITATIONS
-        limitations = limitations.replace("AKShare / 东方财富", state["market_facts"].get("source", "AKShare / 东方财富"))
         if "rag_facts" in state:
             limitations = ("行情、结构化财务及新闻的原有计算口径不变；本地PDF正文片段单独列示，"
                            "不表示完整财报已读取或其适用于行情时点。" + state["rag_facts"]["limitations"])

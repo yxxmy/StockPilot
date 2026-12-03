@@ -1,6 +1,6 @@
 """真实Streamlit表单→原LangGraph→临时SQLite集成；所有样本仅为离线测试。"""
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 import os
@@ -12,6 +12,7 @@ from streamlit.testing.v1 import AppTest
 from agents import workflow, retrieval
 from agents.deepseek import AgentError
 from memory import MemoryStoreError, ReportStore
+from memory.watchlists import WatchlistStore
 from ui import service
 from ui.charts import market_chart
 
@@ -46,10 +47,99 @@ def test_initial_page_no_analysis_or_db(graph):
     at = app()
     assert not at.exception and not at.error
     assert "**StockPilot**" in [item.value for item in at.markdown]
+    quick_links = [item.proto for item in at.get("page_link")]
+    assert [link.label for link in quick_links] == ["市场日报", "市场热点", "个股波动预测", "自选研究"]
+    assert all(link.page_script_hash for link in quick_links)
     assert "<h1>个股分析</h1>" in [item.proto.body for item in at.get("html")]
     graph.assert_not_called()
     assert not Path(os.environ["STOCKPILOT_DB_PATH"]).exists()
     assert len(at.tabs) == 4
+
+
+def test_quick_analysis_uses_local_mode_and_prefills_sidebar(graph):
+    quotes = graph.return_value.copy()
+    quotes["date"] = pd.date_range(end=date.today(), periods=len(quotes), freq="B")
+    graph.return_value = quotes
+    at = app()
+    at.session_state["mode"] = "DeepSeek"
+    at.run()
+    at.text_input(key="home_quick_symbol").set_value("000001")
+    next(button for button in at.tabs[0].button if button.label == "快速分析").click().run()
+
+    assert not at.exception and not at.error, [item.value for item in at.error]
+    assert at.text_input(key="symbol").value == "000001"
+    assert at.selectbox(key="mode").value == "DeepSeek"
+    result = at.session_state["result"]
+    assert result["symbol"] == "000001"
+    assert date.fromisoformat(result["end_date"]) - date.fromisoformat(result["start_date"]) == timedelta(days=365)
+    assert at.session_state["last_attempt"]["mode"] == "本地规则"
+    graph.assert_called_once()
+    assert len(ReportStore().list_reports()) == 1
+
+
+@pytest.mark.parametrize("existing_group", [False, True])
+def test_result_adds_the_displayed_stock_to_watchlist(graph, existing_group):
+    store = WatchlistStore()
+    group = store.create("长期观察") if existing_group else None
+    at = submit(app())
+    at.session_state["home_watchlist_picker_600519"] = True
+    at.run()
+    assert not at.exception and not store.members(group)
+    at.text_input(key="symbol").set_value("000001")
+    label = "确认加入" if existing_group else "创建分组并加入"
+    next(button for button in at.button if button.label == label).click().run()
+
+    assert not at.exception and at.success
+    assert len(store.groups()) == 1
+    group = next(iter(store.groups()))
+    assert store.members(group) == {"600519": "贵州茅台"}
+    if not existing_group:
+        assert all(button.label != "创建分组并加入" for button in at.button)
+        at.run()
+    next(button for button in at.button if button.label == "确认加入").click().run()
+    assert any("已在该分组" in entry.value for entry in at.info)
+    assert store.members(group) == {"600519": "贵州茅台"}
+    graph.assert_called_once()
+
+
+def test_result_announcements_selects_tab_and_submits_current_stock_only(graph, monkeypatch):
+    retrieve = Mock(return_value={"status": "index_error", "question": "2025 年报", "message": "测试索引不可用"})
+    monkeypatch.setattr("ui.announcement_search.retrieve_document_facts", retrieve)
+    at = submit(app())
+    at.session_state["announcement_search"] = {"symbol": "000001", "question": "旧查询"}
+    at.button(key="home_open_announcements").click().run()
+    assert not at.exception
+    assert at.session_state["home_analysis_tab"] == "RAG原文"
+    assert "announcement_search" not in at.session_state
+    retrieve.assert_not_called()
+
+    at.text_input(key="symbol").set_value("000001")
+    at.tabs[2].text_input[0].set_value("2025 年报")
+    next(button for button in at.tabs[2].button if button.label == "查询公告原文").click().run()
+    assert not at.exception
+    assert retrieve.call_args.kwargs["symbol"] == "600519"
+    assert at.session_state["announcement_search"]["symbol"] == "600519"
+    graph.assert_called_once()
+
+
+def test_result_forecast_prefills_without_starting_forecast(graph, monkeypatch):
+    fetch = Mock()
+    evaluate = Mock()
+    monkeypatch.setattr("ui.forecast_service.snapshots", lambda: ([], 0))
+    monkeypatch.setattr("ui.forecast_service.acquire", fetch)
+    monkeypatch.setattr("ui.forecast_service.run_once", evaluate)
+    at = app()
+    at.text_input(key="symbol").set_value("000001")
+    submit(at)
+    at.session_state["forecast_error"] = "旧预测错误"
+    at.session_state["forecast_result"] = {"experiment": {"data_metadata": {"symbol": "600519"}}}
+    at.button(key="home_open_forecast").click().run()
+
+    assert not at.exception and not at.error
+    assert at.text_input(key="forecast_stock").value == "000001"
+    assert "forecast_result" not in at.session_state
+    fetch.assert_not_called()
+    evaluate.assert_not_called()
 
 
 def test_submit_stock_name_then_code_reuses_same_analysis(graph, monkeypatch):
@@ -129,6 +219,9 @@ def test_local_submit_rerun_and_duplicate_click_single_save(graph):
     assert len(market_tab.get("plotly_chart")) == len(report_tab.get("plotly_chart")) == 1
     assert len(market_tab.metric) == 3
     assert [item.value for item in report_tab.metric] == ["11.00 元", "100 手", "0.00%"]
+    assert "收盘价等于 20 日均线，成交量等于此前 5 个交易日均量。" in report_tab.markdown[0].value
+    chart = next(item for item in report_tab.expander if item.label == "查看收盘价与均线")
+    assert not chart.proto.expanded
     trace = next(item for item in report_tab.expander if item.label == "查看实际执行轨迹")
     assert not trace.proto.expanded and "supervisor -> market" in trace.text[0].value
     saved.pop("stock_name")
@@ -175,7 +268,7 @@ def test_rag_states_and_research_real_route(graph, monkeypatch, status):
     from rag.errors import EmbeddingError, IndexCorruptionError
     official_url = "https://static.cninfo.com.cn/finalpage/2024-06-12/1220324741.PDF"
     hit = {"document_id": "a" * 64, "chunk_id": "b" * 64, "document_name": "仅测试.pdf",
-           "page": 2, "text": "仅测试PDF原文，不是正式财报。", "score": 0.8, "metadata": {"symbol": "600519"},
+           "page": 2, "text": "仅测试PDF原文。股权登记日为2024年6月14日。", "score": 0.8, "metadata": {"symbol": "600519"},
            "official_pdf_url": official_url}
     second_hit = {**hit, "chunk_id": "c" * 64}
     search = Mock(return_value=[hit, second_hit] if status == "ok" else [])
@@ -184,7 +277,7 @@ def test_rag_states_and_research_real_route(graph, monkeypatch, status):
     monkeypatch.setattr(retrieval, "search_documents", search)
     at = app()
     at.checkbox(key="research").check()
-    at.text_area(key="question").set_value("仅测试正文问题")
+    at.text_area(key="question").set_value("测试股权登记日是哪一天？")
     submit(at)
     assert not at.exception and not at.error
     state = at.session_state["result"]
@@ -193,8 +286,12 @@ def test_rag_states_and_research_real_route(graph, monkeypatch, status):
     if status == "ok":
         assert any("仅测试PDF原文" in item.value for item in at.text)
         assert any("物理第2页" in item.label for item in at.expander)
-        for tab in (at.tabs[1], at.tabs[2], at.tabs[3]):
-            assert sum(f"{official_url}#page=2" in item.value for item in tab.markdown) == 2
+        for report in (at.tabs[1], at.tabs[3]):
+            assert any("股权登记日 2024-06-14 [R1]" == item.value for item in report.text)
+            assert sum(f"{official_url}#page=2" in item.value for item in report.markdown) == 1
+            appendix = next(expander for expander in report.expander if expander.label == "核对本地 PDF 原文")
+            assert not appendix.proto.expanded and not appendix.markdown
+        assert sum(f"{official_url}#page=2" in item.value for item in at.tabs[2].markdown) == 2
         assert ReportStore().get_report(state["report_id"])["sources"]["rag"]["references"][0]["official_pdf_url"] == official_url
     else:
         assert at.warning
@@ -304,8 +401,8 @@ def test_report_with_single_session_keeps_unavailable_data_visible(graph):
     assert not at.error and not at.exception
     summary = at.tabs[1]
     assert [item.value for item in summary.metric] == ["11.00 元", "100 手", "暂无数据"]
-    assert any("20 日均线暂缺" in item.value for item in summary.caption)
-    assert any("前 5 个交易日均量" in item.value for item in summary.caption)
+    assert any("20 日均线暂无数据" == item.value for item in summary.caption)
+    assert any("前 5 日均量暂无数据" == item.value for item in summary.caption)
 
 
 def test_report_loads_industry_only_on_click_and_offers_independent_downloads(graph, monkeypatch):
